@@ -18,7 +18,7 @@ jobs:
         run: python3 scripts/generate-sql-udf-reference.py --check
 
   lint:
-    runs-on: graphide-linux-x64-16
+    runs-on: graphide-linux-x64-8
     env:
       CARGO_NET_GIT_FETCH_WITH_CLI: "true"
       CARGO_INCREMENTAL: "0"
@@ -40,7 +40,7 @@ jobs:
           cargo clippy --locked --all-targets --all-features -- -D warnings --A clippy::result_large_err
 
   unit-tests:
-    runs-on: graphide-linux-x64-16
+    runs-on: graphide-linux-x64-8
     env:
       CARGO_NET_GIT_FETCH_WITH_CLI: "true"
       RUST_LOG: info
@@ -65,7 +65,7 @@ jobs:
         timeout-minutes: 15
 
   build-release-main:
-    runs-on: graphide-linux-x64-16
+    runs-on: graphide-linux-x64-8
     env:
       CARGO_NET_GIT_FETCH_WITH_CLI: "true"
     steps:
@@ -74,8 +74,8 @@ jobs:
         id: main-cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          path: target/release/streamling
-          key: main-bin-v2-linux-x86_64-${{ hashFiles('crates/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}
+          path: /tmp/streamling-bin/streamling
+          key: main-bin-v3-linux-x86_64-${{ hashFiles('crates/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}
       - name: Configure Rust toolchain
         if: steps.main-cache.outputs.cache-hit != 'true'
         uses: dtolnay/rust-toolchain@06e5a564a0556e338780f5aecf2e7dcc9b267f07 # 1.96.1
@@ -89,7 +89,10 @@ jobs:
           cache-on-failure: true
       - name: Build release binary
         if: steps.main-cache.outputs.cache-hit != 'true'
-        run: cargo build --release --locked
+        run: |
+          cargo build --release --locked
+          mkdir -p /tmp/streamling-bin
+          cp target/release/streamling /tmp/streamling-bin/streamling
         env:
           CARGO_INCREMENTAL: "0"
           LIBZ_SYS_STATIC: "1"
@@ -98,13 +101,13 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-binary-linux-x86_64
-          path: target/release/streamling
+          path: /tmp/streamling-bin/streamling
           retention-days: 1
           if-no-files-found: error
 
   e2e-tests:
     needs: [build-release-main]
-    runs-on: graphide-linux-x64-16
+    runs-on: graphide-linux-x64-8
     strategy:
       fail-fast: false
       matrix:
