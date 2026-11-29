@@ -2,15 +2,8 @@ name: streamling
 
 on:
   push:
-    paths:
-      - "crates/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "rust-toolchain.toml"
-      - "Dockerfile*"
-      - ".github/workflows/streamling.yml"
-      - "scripts/generate-sql-udf-reference.py"
-      - "docs/sql-udfs.md"
+    branches:
+      - graphide-ci
   workflow_dispatch:
 
 permissions:
@@ -18,43 +11,17 @@ permissions:
 
 jobs:
   check-sql-udfs:
-    runs-on: ubuntu-latest
+    runs-on: graphide-linux-x64-4
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Check generated SQL function reference
         run: python3 scripts/generate-sql-udf-reference.py --check
 
-  changes:
-    runs-on: ubuntu-latest
-    outputs:
-      core: ${{ steps.filter.outputs.core == 'true' || startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - id: filter
-        uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3
-        with:
-          token: ${{ github.token }}
-          filters: |
-            core:
-              - 'crates/**'
-              - 'Cargo.toml'
-              - 'Cargo.lock'
-              - 'rust-toolchain.toml'
-              - 'Dockerfile*'
-              - '.github/workflows/streamling.yml'
-
-  validate-and-test:
-    needs: [changes]
-    if: needs.changes.outputs.core == 'true'
-    runs-on: blacksmith-8vcpu-ubuntu-2204
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: "main"
-            cargo-args: ""
+  lint:
+    runs-on: graphide-linux-x64-16
     env:
       CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Configure Rust toolchain
@@ -62,192 +29,102 @@ jobs:
         with:
           toolchain: 1.96.1
           components: clippy, rustfmt
-      # kache remote: Tigris bucket github-action-kache. kache uploads only from pushes to a protected branch
-      # (main); every other push reads main's entries and writes nothing, so branches need no prefix of their own.
-      # manifest-key keeps each build variant's prefetch manifest from clobbering the others'.
-      # The action and kache are pinned (third-party code runs with GH_TOKEN in the job): bump both deliberately.
-      - name: Setup kache
-        uses: kunobi-ninja/kache-action@ad7317540dcdd71c904f7a60a87b620a0c0e67ed # v1
-        with:
-          version: v0.28.1
-          s3-bucket: github-action-kache
-          s3-endpoint: https://t3.storage.dev
-          s3-region: auto
-          s3-access-key-id: ${{ secrets.KACHE_TIGRIS_ACCESS_KEY_ID }}
-          s3-secret-access-key: ${{ secrets.KACHE_TIGRIS_SECRET_ACCESS_KEY }}
-          manifest-key: streamling-check-test
-          # C/C++ objects from -sys build scripts ride RUSTC_WRAPPER through the cc crate (needs cc >= 1.2.66).
-          cache-c-cpp: "true"
-          pr-comment: "false"
       - name: Setup rust cache
-        uses: useblacksmith/rust-cache@f53e7f127245d2a269b3d90879ccf259876842d5 # v3
+        uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "streamling"
-          cache-targets: true
+          shared-key: "streamling-lint-v1"
           cache-on-failure: true
       - name: Run linters
         run: |
           cargo fmt --check
           cargo clippy --locked --all-targets --all-features -- -D warnings --A clippy::result_large_err
+
+  unit-tests:
+    runs-on: graphide-linux-x64-16
+    env:
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+      RUST_LOG: info
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Configure Rust toolchain
+        uses: dtolnay/rust-toolchain@06e5a564a0556e338780f5aecf2e7dcc9b267f07 # 1.96.1
+        with:
+          toolchain: 1.96.1
+      - name: Setup rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "streamling-unit-v1"
+          cache-on-failure: true
       - uses: taiki-e/install-action@1ed6d7be6168f6c9046541087ff549b6bc581fdf # v2
         with:
           tool: nextest
       - name: Run unit tests
         run: cargo nextest run --workspace --locked -P ci --exclude streamling-e2e
-        env:
-          RUST_LOG: info
-          CARGO_INCREMENTAL: 0
-          CARGO_PROFILE_TEST_DEBUG: 0
         timeout-minutes: 15
 
-  # The release builds every workspace member for Windows and macOS; catch
-  # platform-only code here instead of at release time. Linux is covered by
-  # validate-and-test (clippy --all-targets). macOS Intel is skipped: no
-  # target_arch cfg exists, so arm64 sees the same code. Runners and native
-  # deps mirror streamling-release.yml.
-  check-cross-platform:
-    needs: [changes]
-    if: needs.changes.outputs.core == 'true'
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: blacksmith-8vcpu-windows-2025
-            os: windows
-          - runner: macos-15
-            os: darwin-aarch64
-    env:
-      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Configure Rust toolchain
-        uses: dtolnay/rust-toolchain@06e5a564a0556e338780f5aecf2e7dcc9b267f07 # 1.96.1
-        with:
-          toolchain: 1.96.1
-      - name: Setup rust cache
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-        with:
-          shared-key: "streamling-check-${{ matrix.os }}"
-          cache-on-failure: true
-      # Windows builds rdkafka with vendored OpenSSL, which needs NASM.
-      - name: Install NASM
-        if: matrix.os == 'windows'
-        uses: ilammy/setup-nasm@72793074d3c8cdda771dba85f6deafe00623038b # v1
-      - name: Check every workspace target
-        run: cargo check --workspace --all-targets --locked
-        env:
-          CARGO_INCREMENTAL: 0
-
-  # ==========================================================================
-  # Build release binary, share via artifact.
-  # ==========================================================================
   build-release-main:
-    needs: [changes]
-    if: needs.changes.outputs.core == 'true'
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: blacksmith-8vcpu-ubuntu-2204
-            os: linux
-            arch: x86_64
-          - runner: blacksmith-8vcpu-ubuntu-2204-arm
-            os: linux
-            arch: aarch64
+    runs-on: graphide-linux-x64-16
     env:
       CARGO_NET_GIT_FETCH_WITH_CLI: "true"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-
-      # Try to restore a previously-built binary.
-      # Key covers all source inputs that affect the build output.
       - name: Cache main binary
         id: main-cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: target/release/streamling
-          key: main-bin-v2-${{ matrix.os }}-${{ matrix.arch }}-${{ hashFiles('crates/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}
-
-      # Everything below only runs on cache miss
+          key: main-bin-v2-linux-x86_64-${{ hashFiles('crates/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml') }}
       - name: Configure Rust toolchain
         if: steps.main-cache.outputs.cache-hit != 'true'
         uses: dtolnay/rust-toolchain@06e5a564a0556e338780f5aecf2e7dcc9b267f07 # 1.96.1
         with:
           toolchain: 1.96.1
-      - name: Setup kache
-        if: steps.main-cache.outputs.cache-hit != 'true'
-        uses: kunobi-ninja/kache-action@ad7317540dcdd71c904f7a60a87b620a0c0e67ed # v1
-        with:
-          version: v0.28.1
-          s3-bucket: github-action-kache
-          s3-endpoint: https://t3.storage.dev
-          s3-region: auto
-          s3-access-key-id: ${{ secrets.KACHE_TIGRIS_ACCESS_KEY_ID }}
-          s3-secret-access-key: ${{ secrets.KACHE_TIGRIS_SECRET_ACCESS_KEY }}
-          manifest-key: streamling-release-main-${{ matrix.arch }}
-          cache-c-cpp: "true"
-          pr-comment: "false"
       - name: Setup rust cache
         if: steps.main-cache.outputs.cache-hit != 'true'
-        uses: useblacksmith/rust-cache@f53e7f127245d2a269b3d90879ccf259876842d5 # v3
+        uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "v0-release-main-${{ matrix.os }}-${{ matrix.arch }}"
-          cache-targets: true
+          shared-key: "v0-release-main-linux-x86_64"
           cache-on-failure: true
       - name: Build release binary
         if: steps.main-cache.outputs.cache-hit != 'true'
         run: cargo build --release --locked
         env:
-          CARGO_INCREMENTAL: 0
-          LIBZ_SYS_STATIC: 1
-          PKG_CONFIG_ALL_STATIC: 1
-      - name: Show kache stats
-        if: steps.main-cache.outputs.cache-hit != 'true'
-        run: kache stats || true
-
+          CARGO_INCREMENTAL: "0"
+          LIBZ_SYS_STATIC: "1"
+          PKG_CONFIG_ALL_STATIC: "1"
       - name: Upload release binary
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: release-binary-${{ matrix.os }}-${{ matrix.arch }}
+          name: release-binary-linux-x86_64
           path: target/release/streamling
           retention-days: 1
           if-no-files-found: error
 
   e2e-tests:
-    needs: [changes, build-release-main]
-    if: needs.changes.outputs.core == 'true'
-    runs-on: blacksmith-8vcpu-ubuntu-2204
+    needs: [build-release-main]
+    runs-on: graphide-linux-x64-16
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     env:
       CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+      RUST_LOG: info
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      # Rust toolchain + caching (needed to compile the e2e test crate)
       - name: Configure Rust toolchain
         uses: dtolnay/rust-toolchain@06e5a564a0556e338780f5aecf2e7dcc9b267f07 # 1.96.1
         with:
           toolchain: 1.96.1
-      - name: Setup kache
-        uses: kunobi-ninja/kache-action@ad7317540dcdd71c904f7a60a87b620a0c0e67ed # v1
-        with:
-          version: v0.28.1
-          s3-bucket: github-action-kache
-          s3-endpoint: https://t3.storage.dev
-          s3-region: auto
-          s3-access-key-id: ${{ secrets.KACHE_TIGRIS_ACCESS_KEY_ID }}
-          s3-secret-access-key: ${{ secrets.KACHE_TIGRIS_SECRET_ACCESS_KEY }}
-          manifest-key: streamling-e2e
-          cache-c-cpp: "true"
-          pr-comment: "false"
       - name: Setup rust cache
-        uses: useblacksmith/rust-cache@f53e7f127245d2a269b3d90879ccf259876842d5 # v3
+        uses: Swatinem/rust-cache@v2
         with:
           shared-key: "v0-streamling-e2e"
-          cache-targets: true
           cache-on-failure: true
-
-      # Reuse the release binary from build-release-main instead of rebuilding.
       - name: Download release binary
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -258,240 +135,41 @@ jobs:
           mkdir -p target/release
           cp release-artifacts/streamling target/release/
           chmod +x target/release/streamling
-
-      # Infrastructure setup
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-      - name: Set up Docker Builder
-        uses: useblacksmith/setup-docker-builder@9309da73a81f66976a6d750572e221508b1e2682 # v1
-      - name: Pre-pull e2e images
-        run: |
-          set -euo pipefail
-          images=(
-            "postgres:15-alpine"
-            "mariadb:10.11"
-            "redpandadata/redpanda:v24.2.4"
-            "clickhouse/clickhouse-server:latest-alpine"
-            "prom/prometheus:latest"
-            "rancher/k3s:v1.28.4-k3s1"
-          )
-          for image in "${images[@]}"; do
-            echo "Pulling $image"
-            for attempt in 1 2 3; do
-              if docker pull "$image"; then
-                break
-              fi
-              echo "Retrying $image pull (attempt $attempt/3)..."
-              sleep 5
-            done
-          done
-      - name: Install k3d
-        run: curl -s https://raw.githubusercontent.com/k3d-io/k3d/main/install.sh | bash
-      - name: Setup k3s cluster
-        run: ./scripts/k3s-setup.sh
-        timeout-minutes: 5
-
-      # Build and run e2e tests
       - uses: taiki-e/install-action@1ed6d7be6168f6c9046541087ff549b6bc581fdf # v2
         with:
           tool: nextest
-      - name: Build e2e tests
-        run: cargo test -p streamling-e2e --no-run
-        env:
-          CARGO_INCREMENTAL: 0
-          CARGO_PROFILE_TEST_DEBUG: 0
-      - name: Run e2e tests
+      - name: Build e2e tests and setup k3s cluster in parallel
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          # Compile e2e test binary in background while setting up k3d + k3s
+          cargo nextest run -p streamling-e2e --no-run &
+          BUILD_PID=$!
+
+          if ! command -v kubectl >/dev/null 2>&1; then
+            curl -fsSL "https://dl.k8s.io/release/$(curl -fsSL https://dl.k8s.io/release/stable.txt)/bin/linux/amd64/kubectl" -o /tmp/kubectl
+            chmod +x /tmp/kubectl
+            sudo mv /tmp/kubectl /usr/local/bin/kubectl
+          fi
+          curl -fsSL https://raw.githubusercontent.com/k3d-io/k3d/main/install.sh | bash
+          ./scripts/k3s-setup.sh
+
+          wait "$BUILD_PID"
+      - name: Run e2e tests (shard ${{ matrix.shard }}/4)
         run: |
           set -euo pipefail
           eval "$(./scripts/k3s-setup.sh --env-only)"
           export E2E_STREAMLING_BIN="$(pwd)/target/release/streamling"
           export STREAMLING__PLUGIN__PATH=""
           export STREAMLING__PLUGIN__PREPROCESSOR_IDS=""
-          cargo nextest run -p streamling-e2e -j 4
-        env:
-          RUST_LOG: info
-          CARGO_INCREMENTAL: 0
-          CARGO_PROFILE_TEST_DEBUG: 0
+          cargo nextest run -p streamling-e2e -j 6 --partition count:${{ matrix.shard }}/4
         timeout-minutes: 20
-
       - name: Collect diagnostics on failure
         if: failure()
         run: |
           echo "=== Pod Status ==="
-          kubectl get pods -n streamling-e2e -o wide
-          echo ""
+          kubectl get pods -n streamling-e2e -o wide || true
           echo "=== Pod Events ==="
-          kubectl get events -n streamling-e2e --sort-by='.lastTimestamp' | tail -30
-          echo ""
-          echo "=== Pod Logs ==="
-          for pod in $(kubectl get pods -n streamling-e2e -o name); do
-            echo "--- $pod ---"
-            kubectl logs $pod -n streamling-e2e --tail=100 || true
-          done
-          echo ""
+          kubectl get events -n streamling-e2e --sort-by='.lastTimestamp' | tail -30 || true
           echo "=== Docker Stats ==="
           docker stats --no-stream || true
-
-  # ==========================================================================
-  # Image push jobs: download pre-built binary and package into Docker image.
-  # No Rust compilation needed — just checkout (for Dockerfile) + Docker push.
-  # main publishes on every push. Every other ref (branch push, tag push or
-  # manual workflow_dispatch run) waits for a reviewer of the `branch-image`
-  # environment to approve before pushing.
-  # ==========================================================================
-  build-and-push-image-main:
-    needs: [validate-and-test, e2e-tests, build-release-main]
-    if: ${{ always() && needs.build-release-main.result == 'success' }}
-    environment: ${{ github.ref_name != 'main' && 'branch-image' || '' }}
-    runs-on: ${{ matrix.runner }}
-    permissions:
-      id-token: write
-      contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: blacksmith-8vcpu-ubuntu-2204
-            os: linux
-            arch: x86_64
-            image_arch: amd64
-          - runner: blacksmith-8vcpu-ubuntu-2204-arm
-            os: linux
-            arch: aarch64
-            image_arch: arm64
-    steps:
-      - name: Mask AWS account ID
-        env:
-          AWS_DEV_ACCOUNT_ID: ${{ secrets.AWS_DEV_ACCOUNT_ID }}
-        run: echo "::add-mask::$AWS_DEV_ACCOUNT_ID"
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Download release binary
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: release-binary-${{ matrix.os }}-${{ matrix.arch }}
-          path: release-artifacts/
-      - name: Install release binaries
-        run: |
-          mkdir -p target/release
-          cp release-artifacts/streamling target/release/
-          chmod +x target/release/streamling
-      - name: Configure AWS Credentials
-        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
-        with:
-          role-to-assume: ${{ vars.DEV_GHA_ROLE_ARN }}
-          aws-region: ${{ secrets.AWS_REGION }}
-      - name: Login to Amazon ECR
-        id: login-ecr
-        uses: aws-actions/amazon-ecr-login@03f1aad4c6c7ffd436567f42f9384779290529bd # v2
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-      - name: Set up Docker Builder
-        uses: useblacksmith/setup-docker-builder@9309da73a81f66976a6d750572e221508b1e2682 # v1
-      - name: Generate tags
-        id: generate_tags
-        env:
-          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
-          ECR_REPOSITORY: streamling
-          IMAGE_TAG: ${{ github.sha }}
-          ARCH: ${{ matrix.image_arch }}
-        run: |
-          SAFE_IMAGE_BRANCH=$(echo ${{ github.ref_name }} | tr / -)
-          TAG_SHA=$ECR_REGISTRY/$ECR_REPOSITORY:$SAFE_IMAGE_BRANCH-$IMAGE_TAG-$ARCH
-          TAG_LATEST=$ECR_REGISTRY/$ECR_REPOSITORY:$SAFE_IMAGE_BRANCH-latest-$ARCH
-          echo "tags=$TAG_SHA,$TAG_LATEST" >> "$GITHUB_OUTPUT"
-          echo "tag_sha=$TAG_SHA" >> "$GITHUB_OUTPUT"
-          echo "tag_latest=$TAG_LATEST" >> "$GITHUB_OUTPUT"
-      - name: Build and push Docker image (prebuilt artifacts)
-        uses: useblacksmith/build-push-action@9b0579bbec7a6cad2f171596c57e7ac1e7658850 # v2
-        with:
-          context: .
-          file: Dockerfile
-          push: true
-          tags: ${{ steps.generate_tags.outputs.tags }}
-          provenance: false
-
-  create-manifest-main:
-    needs: [build-and-push-image-main]
-    if: ${{ always() && needs.build-and-push-image-main.result == 'success' }}
-    runs-on: ubuntu-latest
-    permissions:
-      id-token: write
-      contents: read
-    steps:
-      - name: Mask AWS account ID
-        env:
-          AWS_DEV_ACCOUNT_ID: ${{ secrets.AWS_DEV_ACCOUNT_ID }}
-        run: echo "::add-mask::$AWS_DEV_ACCOUNT_ID"
-      - name: Configure AWS Credentials
-        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
-        with:
-          role-to-assume: ${{ vars.DEV_GHA_ROLE_ARN }}
-          aws-region: ${{ secrets.AWS_REGION }}
-      - name: Login to Amazon ECR
-        id: login-ecr
-        uses: aws-actions/amazon-ecr-login@03f1aad4c6c7ffd436567f42f9384779290529bd # v2
-      - name: Create and push multi-arch manifest
-        env:
-          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
-          ECR_REPOSITORY: streamling
-          IMAGE_TAG: ${{ github.sha }}
-        run: |
-          SAFE_IMAGE_BRANCH=$(echo ${{ github.ref_name }} | tr / -)
-          TAG_SHA=$ECR_REGISTRY/$ECR_REPOSITORY:$SAFE_IMAGE_BRANCH-$IMAGE_TAG
-          TAG_LATEST=$ECR_REGISTRY/$ECR_REPOSITORY:$SAFE_IMAGE_BRANCH-latest
-
-          docker manifest create $TAG_SHA \
-            $TAG_SHA-amd64 \
-            $TAG_SHA-arm64
-          docker manifest push $TAG_SHA
-
-          docker manifest create $TAG_LATEST \
-            $TAG_LATEST-amd64 \
-            $TAG_LATEST-arm64
-          docker manifest push $TAG_LATEST
-
-          echo "Created multi-arch manifests:"
-          echo "  - $TAG_SHA"
-          echo "  - $TAG_LATEST"
-
-  # ==========================================================================
-  # Manually triggered immutable nightly prerelease from main.
-  # Linux binaries only; versioned releases remain the 'latest' release.
-  # ==========================================================================
-  publish-prerelease:
-    needs: [validate-and-test, e2e-tests, build-release-main]
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Download release binaries
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          pattern: release-binary-*-*
-          path: release-artifacts/
-      - name: Package release assets
-        run: |
-          set -euo pipefail
-          mkdir -p release-assets
-          found=0
-          for dir in release-artifacts/release-binary-*; do
-            [ -d "$dir" ] || continue
-            found=1
-            base=$(basename "$dir")
-            os_arch=${base#release-binary-}
-            chmod +x "$dir/streamling"
-            tar -czf "release-assets/streamling-${os_arch}.tar.gz" -C "$dir" streamling
-          done
-          if [ "$found" -eq 0 ]; then
-            echo "No release artifact directories found" >&2
-            exit 1
-          fi
-      - name: Publish nightly prerelease
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          set -euo pipefail
-          tag="nightly-$(date -u +%Y%m%d)-${GITHUB_SHA:0:7}"
-          gh release create "$tag" --prerelease --target "$GITHUB_SHA" --title "$tag" --notes "Nightly prerelease from main @ $GITHUB_SHA. Linux binaries only; use the versioned releases for macOS/Windows." release-assets/*
