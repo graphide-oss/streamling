@@ -108,7 +108,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6]
     env:
       CARGO_NET_GIT_FETCH_WITH_CLI: "true"
       RUST_LOG: info
@@ -155,14 +155,14 @@ jobs:
           ./scripts/k3s-setup.sh
 
           wait "$BUILD_PID"
-      - name: Run e2e tests (shard ${{ matrix.shard }}/4)
+      - name: Run e2e tests (shard ${{ matrix.shard }}/6)
         run: |
           set -euo pipefail
           eval "$(./scripts/k3s-setup.sh --env-only)"
           export E2E_STREAMLING_BIN="$(pwd)/target/release/streamling"
           export STREAMLING__PLUGIN__PATH=""
           export STREAMLING__PLUGIN__PREPROCESSOR_IDS=""
-          cargo nextest run -p streamling-e2e -j 6 --partition count:${{ matrix.shard }}/4
+          cargo nextest run -p streamling-e2e -j 8 --partition count:${{ matrix.shard }}/6
         timeout-minutes: 20
       - name: Collect diagnostics on failure
         if: failure()
